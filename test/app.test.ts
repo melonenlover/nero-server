@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { afterEach, beforeEach, test } from 'node:test'
+import { createApp } from '../src/app.ts'
+
+const ada = 'a'.repeat(32)
+const bob = 'b'.repeat(32)
+let base: string
+let server: Server
+let time: number
+let sweep: () => void
+let mojang: 'up' | 'down'
+/** What Mojang knows: who joined with which value. */
+let joined: Map<string, string>
+
+beforeEach(async () => {
+  time = 1_800_000_000_000
+  mojang = 'up'
+  joined = new Map()
+  const app = createApp({
+    secret: Buffer.alloc(32, 7),
+    now: () => time,
+    hasJoined: async (name, serverId) => {
+      if (mojang === 'down') throw new Error('down')
+      return joined.get(serverId) === name ? { id: name === 'Ada' ? ada : bob, name } : null
+    }
+  })
+  sweep = app.sweep
+  server = createServer((q, r) => void app.handle(q, r))
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+})
+afterEach(() => new Promise((done) => server.close(done)))
+
+const send = async (method: string, path: string, body?: unknown, token?: string, headers: Record<string, string> = {}) => {
+  const response = await fetch(base + path, { method, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), headers: { ...headers, ...(token && { authorization: `Bearer ${token}` }) } })
+  return { status: response.status, body: (await response.json()) as Record<string, any> }
+}
+const challenge = async () => (await send('POST', '/v1/challenge')).body.challenge as string
+// Written out on purpose instead of imported: the mod in Java has to calculate the same.
+const serverId = (c: string) => createHash('sha1').update(`nero-presence:${c}`).digest('hex')
+const signIn = async (name: string) => {
+  const c = await challenge()
+  joined.set(serverId(c), name)
+  return (await send('POST', '/v1/session', { name, challenge: c })).body.token as string
+}
+
+test('players of NERO find each other, and only those asked about are named', async () => {
+  const [a, b] = [await signIn('Ada'), await signIn('Bob')]
+  assert.deepEqual((await send('POST', '/v1/presence', { players: [bob] }, a)).body.nero, [])
+  // With dashes, the way games write it, and next to nonsense.
+  const dashed = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+  assert.deepEqual((await send('POST', '/v1/presence', { players: [dashed, 'c'.repeat(32), 'nonsense', 5] }, b)).body.nero, [ada])
+  assert.deepEqual((await send('POST', '/v1/presence', {}, a)).body.nero, [])
+})
+
+test('leaves the list by hiding, quitting or going silent', async () => {
+  const [a, b] = [await signIn('Ada'), await signIn('Bob')]
+  const seen = async () => (await send('POST', '/v1/presence', { players: [ada] }, b)).body.nero.length === 1
+  const report = (body: object) => send('POST', '/v1/presence', body, a)
+  await report({})
+  assert.equal(await seen(), true)
+  await report({ visible: false })
+  assert.equal(await seen(), false)
+  await report({ visible: true })
+  await send('DELETE', '/v1/presence', undefined, a)
+  assert.equal(await seen(), false)
+  await report({})
+  time += 151_000
+  assert.equal(await seen(), false)
+  sweep()
+})
+
+test('nobody can pretend to be someone else', async () => {
+  const c = await challenge()
+  joined.set(serverId(c), 'Bob')
+  assert.equal((await send('POST', '/v1/session', { name: 'Ada', challenge: c })).status, 403)
+  // The raw challenge must not count, or this server could collect sign-ins for other servers.
+  const raw = await challenge()
+  joined.set(raw, 'Ada')
+  assert.equal((await send('POST', '/v1/session', { name: 'Ada', challenge: raw })).status, 403)
+  const old = await challenge()
+  joined.set(serverId(old), 'Ada')
+  time += 61_000
+  assert.equal((await send('POST', '/v1/session', { name: 'Ada', challenge: old })).status, 400)
+  assert.equal((await send('POST', '/v1/session', { name: 'Ada', challenge: 'made-up' })).status, 400)
+  assert.equal((await send('POST', '/v1/session', { name: '../x', challenge: await challenge() })).status, 400)
+})
+
+test('forged, foreign and old sessions are refused', async () => {
+  const token = await signIn('Ada')
+  const forged = token.replace(ada, bob)
+  for (const bad of [undefined, 'x', forged, await challenge(), `${token}x`]) assert.equal((await send('POST', '/v1/presence', {}, bad)).status, 401)
+  time += 12 * 3600_000 + 1
+  assert.equal((await send('POST', '/v1/presence', {}, token)).status, 401)
+})
+
+test('says so when Mojang is away', async () => {
+  mojang = 'down'
+  assert.equal((await send('POST', '/v1/session', { name: 'Ada', challenge: await challenge() })).status, 502)
+})
+
+test('survives nonsense and floods', async () => {
+  const token = await signIn('Ada')
+  for (const body of ['{', '[]', 'null', '"x"']) assert.equal((await send('POST', '/v1/presence', body, token)).status, 400)
+  assert.equal((await send('POST', '/v1/presence', { players: Array(301).fill(ada) }, token)).status, 400)
+  assert.equal((await send('POST', '/v1/presence', { players: 'x'.repeat(40_000) }, token)).status, 413)
+  assert.equal((await send('GET', '/v1/other')).status, 404)
+  assert.equal((await send('GET', '/health')).status, 200)
+  const flood = await Promise.all(Array.from({ length: 40 }, () => send('POST', '/v1/challenge')))
+  assert.ok(flood.some((r) => r.status === 429))
+  // Someone else is not punished for it, and a made-up header doesn't help the flooder.
+  assert.equal((await send('POST', '/v1/challenge', undefined, undefined, { 'cf-connecting-ip': '1.2.3.4' })).status, 200)
+  assert.equal((await send('POST', '/v1/challenge', undefined, undefined, { 'x-forwarded-for': '5.6.7.8' })).status, 429)
+  time += 120_000
+  assert.equal((await send('POST', '/v1/challenge')).status, 200)
+})
