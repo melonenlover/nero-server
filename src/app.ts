@@ -28,6 +28,12 @@ class Refused extends Error {
 /** An accent colour and the names of cosmetics every NERO brings along. Never a picture, never free text. */
 const CLOTHES = /^[0-9a-f]{6}:[a-z0-9-]{1,40}(,[a-z0-9-]{1,40}){0,5}$/i
 
+/** One of the emotes every NERO brings along. */
+const EMOTE = /^emote-[a-z]{1,20}$/
+/** How long a question for emotes stays open, and how long an answer is worth something. */
+const LISTEN = 25_000
+const EMOTE_AGE = 60_000
+
 const idOf = (value: unknown): string | null => {
   const plain = typeof value === 'string' ? value.replaceAll('-', '').toLowerCase() : ''
   return /^[0-9a-f]{32}$/.test(plain) ? plain : null
@@ -56,27 +62,36 @@ async function bodyOf(request: IncomingMessage): Promise<Record<string, unknown>
  *
  * It passes on which NERO cosmetics someone wears, so others can see them.
  *
+ * Emotes have to arrive at once. So a game asks once, and the answer waits until someone moves.
+ *
  * It never sees a Minecraft token and is never told which server someone plays on. The players
  * someone asks about are answered and dropped, not stored and not logged.
  */
 export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
   const signer = new Signer(secret, now)
   const online = new Map<string, { until: number; wears?: string }>()
+  /** The last emote of each player, or that it ended. Numbered, so a game can ask for what it has not seen. */
+  const emotes = new Map<string, { emote: string | null; number: number; at: number }>()
+  const listeners = new Set<{ players: Set<string>; tell: () => void }>()
+  // Goes on counting after a restart.
+  let number = now()
+  const movers = new Limiter(20, 60, now)
+  const ears = new Limiter(60, 90, now)
   const strangers = new Limiter(20, 10, now)
   const members = new Limiter(30, 20, now)
 
   const sweep = () => {
     for (const [id, { until }] of online) if (until <= now()) online.delete(id)
-    strangers.sweep()
-    members.sweep()
+    for (const [id, { at }] of emotes) if (at + EMOTE_AGE <= now()) emotes.delete(id)
+    for (const limiter of [strangers, members, movers, ears]) limiter.sweep()
   }
 
   // Cloudflare in front of Render sets this header itself. Others can be written by anyone.
   const addressOf = (request: IncomingMessage) => String(request.headers['cf-connecting-ip'] ?? request.socket.remoteAddress ?? '')
-  const memberOf = (request: IncomingMessage) => {
+  const memberOf = (request: IncomingMessage, limiter = members) => {
     const id = signer.open('session', request.headers.authorization?.replace(/^Bearer /, ''))
     if (!id) throw new Refused(401, 'Sign in again')
-    if (!members.allow(id)) throw new Refused(429, 'Too many requests')
+    if (!limiter.allow(id)) throw new Refused(429, 'Too many requests')
     return id
   }
   const stranger = (request: IncomingMessage) => {
@@ -121,6 +136,41 @@ export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
     'DELETE /v1/presence': async (request) => {
       online.delete(memberOf(request))
       return {}
+    },
+
+    'POST /v1/emote': async (request) => {
+      const id = memberOf(request, movers)
+      const { emote } = await bodyOf(request)
+      if (emote !== null && (typeof emote !== 'string' || !EMOTE.test(emote))) throw new Refused(400, 'Not an emote')
+      emotes.set(id, { emote, number: ++number, at: now() })
+      for (const listener of listeners) if (listener.players.has(id)) listener.tell()
+      return {}
+    },
+
+    'POST /v1/emotes': async (request) => {
+      memberOf(request, ears)
+      const { players, after } = await bodyOf(request)
+      if (!Array.isArray(players) || players.length > MAX_PLAYERS) throw new Refused(400, 'Too many players')
+      const asked = new Set(players.map(idOf).filter((p) => p !== null))
+      // Whoever asks for the first time only wants to know what happens from now on.
+      const seen = typeof after === 'number' && after <= number ? after : number
+      const news = () => [...asked].flatMap((p) => (emotes.get(p) && emotes.get(p)!.number > seen ? [[p, emotes.get(p)!] as const] : []))
+      if (!news().length && asked.size) {
+        let leave = () => {}
+        await new Promise<void>((done) => {
+          const listener = { players: asked, tell: done }
+          const timer = setTimeout(done, LISTEN)
+          request.socket.once('close', done)
+          listeners.add(listener)
+          leave = () => {
+            clearTimeout(timer)
+            request.socket.off('close', done)
+            listeners.delete(listener)
+          }
+        }).finally(() => leave())
+      }
+      const found = news()
+      return { after: Math.max(seen, ...found.map(([, { number: n }]) => n)), emotes: Object.fromEntries(found.map(([p, { emote }]) => [p, emote])) }
     }
   }
 

@@ -68,6 +68,28 @@ test('shows which cosmetics others wear', async () => {
   for (const bad of ['hello', '8f7aff:', '8f7aff:<b>', 5, `8f7aff:${'a,'.repeat(9)}a`]) assert.equal((await send('POST', '/v1/presence', { wears: bad }, a)).status, 400)
 })
 
+test('an emote arrives at once, and only at those who asked for this player', async () => {
+  const [a, b] = [await signIn('Ada'), await signIn('Bob')]
+  let done = false
+  const waiting = send('POST', '/v1/emotes', { players: [ada] }, b).finally(() => (done = true))
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(done, false)
+  await send('POST', '/v1/emote', { emote: 'emote-wave' }, b)
+  await new Promise((r) => setTimeout(r, 60))
+  assert.equal(done, false)
+  await send('POST', '/v1/emote', { emote: 'emote-clap' }, a)
+  const { after, emotes } = (await waiting).body
+  assert.deepEqual(emotes, { [ada]: 'emote-clap' })
+  // What happened between two questions is not lost, and nothing arrives twice.
+  await send('POST', '/v1/emote', { emote: null }, a)
+  const next = (await send('POST', '/v1/emotes', { players: [ada], after }, b)).body
+  assert.deepEqual(next.emotes, { [ada]: null })
+  assert.ok(next.after > after)
+  for (const bad of ['dance', 'emote-<b>', 5]) assert.equal((await send('POST', '/v1/emote', { emote: bad }, a)).status, 400)
+  time += 61_000
+  sweep()
+})
+
 test('leaves the list by hiding, quitting or going silent', async () => {
   const [a, b] = [await signIn('Ada'), await signIn('Bob')]
   const seen = async () => (await send('POST', '/v1/presence', { players: [ada] }, b)).body.nero.length === 1
