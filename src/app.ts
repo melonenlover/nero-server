@@ -160,7 +160,7 @@ export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
 
     'POST /v1/emotes': async (request) => {
       memberOf(request, ears)
-      const { players, after, own } = await bodyOf(request)
+      const { players, after, own, wait } = await bodyOf(request)
       if (!Array.isArray(players) || players.length > MAX_PLAYERS) throw new Refused(400, 'Too many players')
       const asked = new Set(players.map(idOf).filter((p) => p !== null))
       // Whoever asks for the first time only wants to know what happens from now on.
@@ -170,7 +170,7 @@ export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
         let leave = () => {}
         await new Promise<void>((done) => {
           const listener = { players: asked, tell: done }
-          const timer = setTimeout(done, LISTEN)
+          const timer = setTimeout(done, typeof wait === 'number' && wait >= 1 ? Math.min(LISTEN, wait * 1000) : LISTEN)
           request.socket.once('close', done)
           listeners.add(listener)
           leave = () => {

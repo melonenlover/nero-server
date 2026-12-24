@@ -113,6 +113,12 @@ test('an emote someone made arrives with its movement, and nothing else gets thr
   assert.equal((await send('POST', '/v1/emotes', { players: [ada], after, own: true }, b)).body.films, undefined)
 })
 
+test('waits only as long as the game wants to', async () => {
+  const b = await signIn('Bob'), begun = Date.now()
+  assert.deepEqual((await send('POST', '/v1/emotes', { players: [ada], wait: 1 }, b)).body.emotes, {})
+  assert.ok(Date.now() - begun < 5000)
+})
+
 test('leaves the list by hiding, quitting or going silent', async () => {
   const [a, b] = [await signIn('Ada'), await signIn('Bob')]
   const seen = async () => (await send('POST', '/v1/presence', { players: [ada] }, b)).body.nero.length === 1

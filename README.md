@@ -20,7 +20,7 @@ npm test
 | `POST /v1/session` `{ name, challenge }` | A session for 12 hours, after Mojang confirmed the player |
 | `POST /v1/presence` `{ visible, players, wears }` | Which of these players use NERO, what they wear, and when to report again |
 | `POST /v1/emote` `{ emote, film }` | Starts an emote, or ends it with `null`. `film` only for one the player made |
-| `POST /v1/emotes` `{ players, after, own }` | Waits up to 25 seconds until one of these players starts or ends an emote. With `own`, the movements come along |
+| `POST /v1/emotes` `{ players, after, own, wait }` | Waits `wait` seconds, at most 25, until one of these players starts or ends an emote. With `own`, the movements come along |
 | `DELETE /v1/presence` | Leaves the list |
 | `GET /health` | For Render |
 
