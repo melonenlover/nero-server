@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Limiter } from './limits.ts'
+import { filmOf, type Film } from './film.ts'
 import { serverIdOf, Signer } from './tokens.ts'
 
 /** Answers who proved to Mojang that they play as `name`, or null. Throws when Mojang can't be asked. */
@@ -12,6 +13,8 @@ export interface AppOptions {
 }
 
 const MAX_BODY = 32 * 1024
+/** A movement someone made is larger than anything else a game sends. */
+const MAX_FILM_BODY = 100 * 1024
 const MAX_PLAYERS = 300
 /** Players report once a minute. Missing two reports means they are gone. */
 const EVERY_SECONDS = 60
@@ -30,6 +33,10 @@ const CLOTHES = /^[0-9a-f]{6}:[a-z0-9-]{1,40}(,[a-z0-9-]{1,40}){0,5}$/i
 
 /** One of the emotes every NERO brings along. */
 const EMOTE = /^emote-[a-z]{1,20}$/
+/** One that a player made. It comes with its movement, never with its name. */
+const OWN_EMOTE = /^emote-own[a-z]{10}$/
+/** Films in one answer. Whoever stands among more dancers than that sees the rest a moment later or not at all. */
+const MAX_FILMS = 12
 /** How long a question for emotes stays open, and how long an answer is worth something. */
 const LISTEN = 25_000
 const EMOTE_AGE = 60_000
@@ -39,12 +46,12 @@ const idOf = (value: unknown): string | null => {
   return /^[0-9a-f]{32}$/.test(plain) ? plain : null
 }
 
-async function bodyOf(request: IncomingMessage): Promise<Record<string, unknown>> {
+async function bodyOf(request: IncomingMessage, most = MAX_BODY): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of request as AsyncIterable<Buffer>) {
     size += chunk.length
-    if (size > MAX_BODY) throw new Refused(413, 'Too large')
+    if (size > most) throw new Refused(413, 'Too large')
     chunks.push(chunk)
   }
   try {
@@ -64,6 +71,8 @@ async function bodyOf(request: IncomingMessage): Promise<Record<string, unknown>
  *
  * Emotes have to arrive at once. So a game asks once, and the answer waits until someone moves.
  *
+ * Emotes that players made travel the same way: only how the joints move, checked number by number, kept for a minute.
+ *
  * It never sees a Minecraft token and is never told which server someone plays on. The players
  * someone asks about are answered and dropped, not stored and not logged.
  */
@@ -71,7 +80,7 @@ export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
   const signer = new Signer(secret, now)
   const online = new Map<string, { until: number; wears?: string }>()
   /** The last emote of each player, or that it ended. Numbered, so a game can ask for what it has not seen. */
-  const emotes = new Map<string, { emote: string | null; number: number; at: number }>()
+  const emotes = new Map<string, { emote: string | null; film?: Film; number: number; at: number }>()
   const listeners = new Set<{ players: Set<string>; tell: () => void }>()
   // Goes on counting after a restart.
   let number = now()
@@ -140,16 +149,18 @@ export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
 
     'POST /v1/emote': async (request) => {
       const id = memberOf(request, movers)
-      const { emote } = await bodyOf(request)
+      const { emote, film } = await bodyOf(request, MAX_FILM_BODY)
       if (emote !== null && (typeof emote !== 'string' || !EMOTE.test(emote))) throw new Refused(400, 'Not an emote')
-      emotes.set(id, { emote, number: ++number, at: now() })
+      const own = emote !== null && OWN_EMOTE.test(emote), movement = own ? filmOf(film) : null
+      if (own && !movement) throw new Refused(400, 'Not a movement')
+      emotes.set(id, { emote, ...(movement && { film: movement }), number: ++number, at: now() })
       for (const listener of listeners) if (listener.players.has(id)) listener.tell()
       return {}
     },
 
     'POST /v1/emotes': async (request) => {
       memberOf(request, ears)
-      const { players, after } = await bodyOf(request)
+      const { players, after, own } = await bodyOf(request)
       if (!Array.isArray(players) || players.length > MAX_PLAYERS) throw new Refused(400, 'Too many players')
       const asked = new Set(players.map(idOf).filter((p) => p !== null))
       // Whoever asks for the first time only wants to know what happens from now on.
@@ -170,7 +181,13 @@ export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
         }).finally(() => leave())
       }
       const found = news()
-      return { after: Math.max(seen, ...found.map(([, { number: n }]) => n)), emotes: Object.fromEntries(found.map(([p, { emote }]) => [p, emote])) }
+      // Games from before 0.11 don't ask for them.
+      const films = own === true ? found.filter(([, { film }]) => film).slice(0, MAX_FILMS) : []
+      return {
+        after: Math.max(seen, ...found.map(([, { number: n }]) => n)),
+        emotes: Object.fromEntries(found.map(([p, { emote }]) => [p, emote])),
+        ...(films.length && { films: Object.fromEntries(films.map(([p, { film }]) => [p, film])) })
+      }
     }
   }
 

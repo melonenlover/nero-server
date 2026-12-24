@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { deflateRawSync } from 'node:zlib'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, beforeEach, test } from 'node:test'
@@ -88,6 +89,28 @@ test('an emote arrives at once, and only at those who asked for this player', as
   for (const bad of ['dance', 'emote-<b>', 5]) assert.equal((await send('POST', '/v1/emote', { emote: bad }, a)).status, 400)
   time += 61_000
   sweep()
+})
+
+/** A movement in which everyone stands still, or with one number changed. */
+const film = (frames = 20, change?: (numbers: Int16Array) => void) => {
+  const numbers = new Int16Array(frames * 42)
+  for (let i = 6; i < numbers.length; i += 7) numbers[i] = 32000
+  change?.(numbers)
+  return { frames, joints: deflateRawSync(Buffer.from(numbers.buffer)).toString('base64') }
+}
+
+test('an emote someone made arrives with its movement, and nothing else gets through', async () => {
+  const [a, b] = [await signIn('Ada'), await signIn('Bob')], own = 'emote-ownabcdefghij'
+  const { after } = (await send('POST', '/v1/emotes', { players: [], own: true }, b)).body
+  assert.equal((await send('POST', '/v1/emote', { emote: own, film: { ...film(), name: 'free text' } }, a)).status, 200)
+  assert.deepEqual((await send('POST', '/v1/emotes', { players: [ada], after, own: true }, b)).body.films, { [ada]: film() })
+  // A game that does not know them is not bothered with them.
+  assert.equal((await send('POST', '/v1/emotes', { players: [ada], after }, b)).body.films, undefined)
+  const wrong = [undefined, 'text', film(801), { ...film(), frames: 19 }, { ...film(), frames: 21 }, { frames: 20, joints: 'AAAA' }, { frames: 20, joints: 'no base64!' }, film(20, (n) => (n[0] = 30000)), film(20, (n) => (n[6] = 0))]
+  for (const each of wrong) assert.equal((await send('POST', '/v1/emote', { emote: own, film: each }, a)).status, 400)
+  // What is not made by a player never carries a movement.
+  await send('POST', '/v1/emote', { emote: 'emote-wave', film: film() }, a)
+  assert.equal((await send('POST', '/v1/emotes', { players: [ada], after, own: true }, b)).body.films, undefined)
 })
 
 test('leaves the list by hiding, quitting or going silent', async () => {
