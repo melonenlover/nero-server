@@ -56,6 +56,18 @@ test('players of NERO find each other, and only those asked about are named', as
   assert.deepEqual((await send('POST', '/v1/presence', {}, a)).body.nero, [])
 })
 
+test('shows which cosmetics others wear', async () => {
+  const [a, b] = [await signIn('Ada'), await signIn('Bob')]
+  const wears = '8f7aff:cape-night,hat-santa'
+  await send('POST', '/v1/presence', { wears }, a)
+  const seen = async () => (await send('POST', '/v1/presence', { players: [ada] }, b)).body.worn
+  assert.deepEqual(await seen(), { [ada]: wears })
+  // Taking everything off, and hiding, both work with the next report.
+  await send('POST', '/v1/presence', {}, a)
+  assert.deepEqual(await seen(), {})
+  for (const bad of ['hello', '8f7aff:', '8f7aff:<b>', 5, `8f7aff:${'a,'.repeat(9)}a`]) assert.equal((await send('POST', '/v1/presence', { wears: bad }, a)).status, 400)
+})
+
 test('leaves the list by hiding, quitting or going silent', async () => {
   const [a, b] = [await signIn('Ada'), await signIn('Bob')]
   const seen = async () => (await send('POST', '/v1/presence', { players: [ada] }, b)).body.nero.length === 1

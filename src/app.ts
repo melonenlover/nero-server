@@ -25,6 +25,9 @@ class Refused extends Error {
   }
 }
 
+/** An accent colour and the names of cosmetics every NERO brings along. Never a picture, never free text. */
+const CLOTHES = /^[0-9a-f]{6}:[a-z0-9-]{1,40}(,[a-z0-9-]{1,40}){0,5}$/i
+
 const idOf = (value: unknown): string | null => {
   const plain = typeof value === 'string' ? value.replaceAll('-', '').toLowerCase() : ''
   return /^[0-9a-f]{32}$/.test(plain) ? plain : null
@@ -51,17 +54,19 @@ async function bodyOf(request: IncomingMessage): Promise<Record<string, unknown>
  * Knows who is playing with NERO right now, and nothing else. It lives in memory: a restart
  * forgets everyone, and a minute later every game has reported again.
  *
+ * It passes on which NERO cosmetics someone wears, so others can see them.
+ *
  * It never sees a Minecraft token and is never told which server someone plays on. The players
  * someone asks about are answered and dropped, not stored and not logged.
  */
 export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
   const signer = new Signer(secret, now)
-  const online = new Map<string, number>()
+  const online = new Map<string, { until: number; wears?: string }>()
   const strangers = new Limiter(20, 10, now)
   const members = new Limiter(30, 20, now)
 
   const sweep = () => {
-    for (const [id, until] of online) if (until <= now()) online.delete(id)
+    for (const [id, { until }] of online) if (until <= now()) online.delete(id)
     strangers.sweep()
     members.sweep()
   }
@@ -102,12 +107,15 @@ export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
 
     'POST /v1/presence': async (request) => {
       const id = memberOf(request)
-      const { visible, players } = await bodyOf(request)
+      const { visible, players, wears } = await bodyOf(request)
       if (players !== undefined && (!Array.isArray(players) || players.length > MAX_PLAYERS)) throw new Refused(400, 'Too many players')
+      if (wears !== undefined && (typeof wears !== 'string' || !CLOTHES.test(wears))) throw new Refused(400, 'Not a list of cosmetics')
       if (visible === false) online.delete(id)
-      else online.set(id, now() + GONE_AFTER)
+      else online.set(id, { until: now() + GONE_AFTER, ...(wears !== undefined && { wears }) })
       const asked = new Set((players ?? []).map(idOf))
-      return { nero: [...asked].filter((p) => p !== null && (online.get(p) ?? 0) > now()), every: EVERY_SECONDS }
+      const nero = [...asked].filter((p) => p !== null && (online.get(p)?.until ?? 0) > now()) as string[]
+      const worn = Object.fromEntries(nero.flatMap((p) => (online.get(p)?.wears ? [[p, online.get(p)!.wears]] : [])))
+      return { nero, worn, every: EVERY_SECONDS }
     },
 
     'DELETE /v1/presence': async (request) => {
