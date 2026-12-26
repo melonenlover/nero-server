@@ -9,6 +9,8 @@ export type HasJoined = (name: string, serverId: string) => Promise<{ id: string
 export interface AppOptions {
   secret: Buffer
   hasJoined: HasJoined
+  /** What a player may wear that others may not, like "og". Throws when nobody can say. */
+  badgesOf?: (id: string) => Promise<string[]>
   now?: () => number
 }
 
@@ -30,6 +32,13 @@ class Refused extends Error {
 
 /** An accent colour and the names of cosmetics every NERO brings along. Never a picture, never free text. */
 const CLOTHES = /^[0-9a-f]{6}:[a-z0-9-]{1,40}(,[a-z0-9-]{1,40}){0,5}$/i
+
+/** Pieces that only some players have. */
+const SPECIAL = /^(?:cape|wings|hat|bandana|shield)-(og|dev)$/
+/** Who has them stays so. Who hasn't may get them soon, and after a failure it is asked again soon. */
+const BADGES_KNOWN = 6 * 3600_000
+const BADGES_MISSING = 120_000
+const BADGES_FAILED = 30_000
 
 /** One of the emotes every NERO brings along. */
 const EMOTE = /^emote-[a-z]{1,20}$/
@@ -76,11 +85,25 @@ async function bodyOf(request: IncomingMessage, most = MAX_BODY): Promise<Record
  * It never sees a Minecraft token and is never told which server someone plays on. The players
  * someone asks about are answered and dropped, not stored and not logged.
  */
-export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
+export function createApp({ secret, hasJoined, badgesOf, now = Date.now }: AppOptions) {
   const signer = new Signer(secret, now)
   const online = new Map<string, { until: number; wears?: string }>()
   /** The last emote of each player, or that it ended. Numbered, so a game can ask for what it has not seen. */
   const emotes = new Map<string, { emote: string | null; film?: Film; number: number; at: number }>()
+  const badges = new Map<string, { owned: string[]; until: number }>()
+  /** The clothes without the pieces this player has no right to. Undefined when nothing is left. */
+  const allowed = async (id: string, wears: string): Promise<string | undefined> => {
+    const cut = wears.indexOf(':'), pieces = wears.slice(cut + 1).split(','), special = pieces.map((p) => SPECIAL.exec(p.toLowerCase())?.[1])
+    if (special.every((s) => s === undefined)) return wears
+    let known = badges.get(id)
+    if (!known || (known.until <= now() && special.some((s) => s !== undefined))) {
+      const old = known?.owned ?? []
+      known = await (badgesOf?.(id) ?? Promise.resolve([])).then((owned) => ({ owned, until: now() + (owned.length ? BADGES_KNOWN : BADGES_MISSING) }), () => ({ owned: old, until: now() + BADGES_FAILED }))
+      badges.set(id, known)
+    }
+    const left = pieces.filter((_, i) => special[i] === undefined || known.owned.includes(special[i]))
+    return left.length ? `${wears.slice(0, cut)}:${left.join(',')}` : undefined
+  }
   const listeners = new Set<{ players: Set<string>; tell: () => void }>()
   // Goes on counting after a restart.
   let number = now()
@@ -92,6 +115,7 @@ export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
   const sweep = () => {
     for (const [id, { until }] of online) if (until <= now()) online.delete(id)
     for (const [id, { at }] of emotes) if (at + EMOTE_AGE <= now()) emotes.delete(id)
+    for (const [id, { until }] of badges) if (until <= now()) badges.delete(id)
     for (const limiter of [strangers, members, movers, ears]) limiter.sweep()
   }
 
@@ -134,8 +158,9 @@ export function createApp({ secret, hasJoined, now = Date.now }: AppOptions) {
       const { visible, players, wears } = await bodyOf(request)
       if (players !== undefined && (!Array.isArray(players) || players.length > MAX_PLAYERS)) throw new Refused(400, 'Too many players')
       if (wears !== undefined && (typeof wears !== 'string' || !CLOTHES.test(wears))) throw new Refused(400, 'Not a list of cosmetics')
+      const shown = wears === undefined || visible === false ? undefined : await allowed(id, wears)
       if (visible === false) online.delete(id)
-      else online.set(id, { until: now() + GONE_AFTER, ...(wears !== undefined && { wears }) })
+      else online.set(id, { until: now() + GONE_AFTER, ...(shown !== undefined && { wears: shown }) })
       const asked = new Set((players ?? []).map(idOf))
       const nero = [...asked].filter((p) => p !== null && (online.get(p)?.until ?? 0) > now()) as string[]
       const worn = Object.fromEntries(nero.flatMap((p) => (online.get(p)?.wears ? [[p, online.get(p)!.wears]] : [])))

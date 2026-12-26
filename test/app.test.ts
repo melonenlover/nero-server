@@ -15,14 +15,23 @@ let sweep: () => void
 let mojang: 'up' | 'down'
 /** What Mojang knows: who joined with which value. */
 let joined: Map<string, string>
+let badges: Record<string, string[]> | null
+let asked: number
 
 beforeEach(async () => {
   time = 1_800_000_000_000
   mojang = 'up'
   joined = new Map()
+  badges = {}
+  asked = 0
   const app = createApp({
     secret: Buffer.alloc(32, 7),
     now: () => time,
+    badgesOf: async (id) => {
+      asked++
+      if (!badges) throw new Error('down')
+      return badges[id] ?? []
+    },
     hasJoined: async (name, serverId) => {
       if (mojang === 'down') throw new Error('down')
       return joined.get(serverId) === name ? { id: name === 'Ada' ? ada : bob, name } : null
@@ -179,4 +188,29 @@ test('survives nonsense and floods', async () => {
   assert.equal((await send('POST', '/v1/challenge', undefined, undefined, { 'x-forwarded-for': '5.6.7.8' })).status, 429)
   time += 120_000
   assert.equal((await send('POST', '/v1/challenge')).status, 200)
+})
+
+test('pieces for a few players are only seen on those who have them', async () => {
+  const [a, b] = [await signIn('Ada'), await signIn('Bob')]
+  const seen = async () => ((await send('POST', '/v1/presence', { players: [ada] }, b)).body.worn as Record<string, string>)[ada]
+  const wear = (wears: string) => send('POST', '/v1/presence', { wears }, a)
+  await wear('8f7aff:cape-og,hat-crown,shield-dev')
+  assert.equal(await seen(), '8f7aff:hat-crown')
+  // With nothing left there is nothing to see, but Ada is still there.
+  await wear('8f7aff:cape-DEV')
+  assert.equal(await seen(), undefined)
+  // The answer is kept for a while, and then asked for again.
+  assert.equal(asked, 1)
+  badges = { [ada]: ['og'] }
+  time += 121_000
+  await wear('8f7aff:cape-og,hat-crown,shield-dev')
+  assert.equal(await seen(), '8f7aff:cape-og,hat-crown')
+  // When nobody can be asked, nothing is taken from someone who had it.
+  badges = null
+  time += 7 * 3600_000
+  await wear('8f7aff:cape-og')
+  assert.equal(await seen(), '8f7aff:cape-og')
+  // Others with names that only look alike are for everyone.
+  await wear('8f7aff:hat-frog,cape-devil')
+  assert.equal(await seen(), '8f7aff:hat-frog,cape-devil')
 })
