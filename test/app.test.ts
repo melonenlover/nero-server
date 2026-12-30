@@ -17,6 +17,8 @@ let mojang: 'up' | 'down'
 let joined: Map<string, string>
 let badges: Record<string, string[]> | null
 let asked: number
+/** What was reported. Null when nobody can say. */
+let verdicts: { hidden: string[]; barred: string[] } | null
 
 beforeEach(async () => {
   time = 1_800_000_000_000
@@ -24,6 +26,7 @@ beforeEach(async () => {
   joined = new Map()
   badges = {}
   asked = 0
+  verdicts = { hidden: [], barred: [] }
   const app = createApp({
     secret: Buffer.alloc(32, 7),
     now: () => time,
@@ -31,6 +34,15 @@ beforeEach(async () => {
       asked++
       if (!badges) throw new Error('down')
       return badges[id] ?? []
+    },
+    look: async (file) => {
+      const text = Buffer.from(file).toString()
+      if (text === 'broken') throw new Error('nobody looks')
+      return text === 'bad' ? { refused: 'picture' } : { cape: fileOf(`seen ${text}`), picture: Buffer.from(`clean ${text}`) }
+    },
+    verdict: async (capes, players) => {
+      if (!verdicts) throw new Error('down')
+      return { hidden: verdicts.hidden.filter((c) => capes.includes(c)), barred: verdicts.barred.filter((p) => players.includes(p)) }
     },
     hasJoined: async (name, serverId) => {
       if (mojang === 'down') throw new Error('down')
@@ -213,4 +225,81 @@ test('pieces for a few players are only seen on those who have them', async () =
   // Others with names that only look alike are for everyone.
   await wear('8f7aff:hat-frog,cape-devil')
   assert.equal(await seen(), '8f7aff:hat-frog,cape-devil')
+})
+
+const png = (text: string) => Buffer.from(text).toString('base64')
+const fileOf = (text: string) => createHash('sha1').update(text).digest('hex')
+const bring = async (text: string, token: string) => {
+  const told = async () => (await send('POST', '/v1/presence', { cape: fileOf(text) }, token)).body.cape
+  const first = await told()
+  if (first === 'send') await send('POST', '/v1/cape', { picture: png(text) }, token)
+  return [first, await told()]
+}
+
+test('a cape someone brought is looked at first, and then others see it', async () => {
+  const [a, b] = [await signIn('Ada'), await signIn('Bob')]
+  assert.deepEqual(await bring('good', a), ['send', 'shown'])
+  const seen = async () => (await send('POST', '/v1/presence', { players: [ada] }, b)).body.capes?.[ada]
+  assert.equal(await seen(), fileOf('seen good'))
+  assert.equal(Buffer.from((await send('POST', '/v1/cape/see', { player: ada, cape: await seen() })).body.picture, 'base64').toString(), 'clean good')
+  // Knowing only the player, or only the cape, is not enough.
+  assert.equal((await send('POST', '/v1/cape/see', { player: bob, cape: await seen() })).status, 404)
+  assert.equal((await send('POST', '/v1/cape/see', { player: ada, cape: 'f'.repeat(40) })).status, 404)
+  // It goes when the player takes it off, or hides.
+  await send('POST', '/v1/presence', {}, a)
+  assert.equal(await seen(), undefined)
+  assert.deepEqual(await bring('good', a), ['shown', 'shown'])
+  await send('POST', '/v1/presence', { cape: fileOf('good'), visible: false }, a)
+  assert.equal(await seen(), undefined)
+})
+
+test('nobody sees a cape that shows something bad, or that nobody could look at', async () => {
+  const [a, b] = [await signIn('Ada'), await signIn('Bob')]
+  assert.deepEqual(await bring('bad', a), ['send', 'refused'])
+  const seen = async () => (await send('POST', '/v1/presence', { players: [ada] }, b)).body.capes
+  assert.equal(await seen(), undefined)
+  assert.equal((await send('POST', '/v1/cape', { picture: png('broken') }, a)).status, 503)
+  assert.deepEqual(await bring('broken', a), ['send', 'send'])
+  verdicts = null
+  assert.deepEqual(await bring('good', a), ['send', 'send'])
+  assert.equal(await seen(), undefined)
+  for (const picture of [undefined, 5, '', 'A'.repeat(540 * 1024)]) assert.equal((await send('POST', '/v1/cape', { picture }, b)).status, 400)
+  assert.equal((await send('POST', '/v1/cape', { picture: png('good') })).status, 401)
+  assert.equal((await send('POST', '/v1/presence', { cape: 'hello' }, a)).status, 400)
+})
+
+test('a reported cape disappears for everyone, and comes back when it was fine', async () => {
+  const [a, b] = [await signIn('Ada'), await signIn('Bob')]
+  await bring('good', a)
+  const seen = async () => (await send('POST', '/v1/presence', { players: [ada] }, b)).body.capes?.[ada]
+  const own = async () => (await send('POST', '/v1/presence', { cape: fileOf('good') }, a)).body.cape
+  const later = async () => { time += 121_000; await own(); sweep(); await new Promise((r) => setTimeout(r, 20)) }
+  verdicts = { hidden: [fileOf('seen good')], barred: [] }
+  await later()
+  assert.equal(await own(), 'hidden')
+  assert.equal(await seen(), undefined)
+  assert.equal((await send('POST', '/v1/cape/see', { player: ada, cape: fileOf('seen good') })).status, 404)
+  // Nobody can say anything: then it stays as it was.
+  verdicts = null
+  await later()
+  assert.equal(await own(), 'hidden')
+  verdicts = { hidden: [], barred: [] }
+  await later()
+  assert.equal(await seen(), fileOf('seen good'))
+  verdicts = { hidden: [], barred: [ada] }
+  await later()
+  assert.equal(await own(), 'barred')
+  assert.equal(await seen(), undefined)
+})
+
+test('capes leave the memory when nobody wears them, and nobody can bring them without end', async () => {
+  const a = await signIn('Ada')
+  await bring('good', a)
+  await send('POST', '/v1/presence', {}, a)
+  time += 11 * 60_000
+  sweep()
+  assert.equal((await send('POST', '/v1/presence', { cape: fileOf('good') }, a)).body.cape, 'send')
+  const answers = []
+  for (let i = 0; i < 20; i++) answers.push((await send('POST', '/v1/cape', { picture: png(`good ${i}`) }, a)).status)
+  assert.ok(answers.filter((s) => s === 429).length >= 8, answers.join())
 })
