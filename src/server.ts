@@ -34,7 +34,7 @@ const verdict = async (capes: string[], players: string[]) => {
 }
 
 // A new secret at every start only means that games sign in again. So there is none to keep or to leak.
-const app = createApp({ secret: randomBytes(32), hasJoined, badgesOf, look: openEyes().look, verdict })
+const app = createApp({ secret: randomBytes(32), hasJoined, badgesOf, look: openEyes().look, ticket: async (ticket) => (await social('ticket', { ticket })).ok === true, verdict })
 const server = createServer((request, response) => void app.handle(request, response))
 server.requestTimeout = 15_000
 server.headersTimeout = 10_000

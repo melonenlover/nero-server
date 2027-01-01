@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Limiter } from './limits.ts'
 import { filmOf, type Film } from './film.ts'
+import { badName } from './guard.ts'
 import type { Seen } from './looker.ts'
 import { serverIdOf, Signer } from './tokens.ts'
 
@@ -15,6 +16,8 @@ export interface AppOptions {
   badgesOf?: (id: string) => Promise<string[]>
   /** Looks at a cape someone brought along. Throws when nobody can look. Without it, there are no such capes. */
   look?: (file: Uint8Array) => Promise<Seen>
+  /** Whether the other server really asked for this picture. */
+  ticket?: (ticket: string) => Promise<boolean>
   /** Which of these capes were reported or blocked, and which of these players may not show any. Throws when nobody can say. */
   verdict?: (capes: string[], players: string[]) => Promise<{ hidden: string[]; barred: string[] }>
   now?: () => number
@@ -40,7 +43,7 @@ class Refused extends Error {
 const CLOTHES = /^[0-9a-f]{6}:[a-z0-9-]{1,40}(,[a-z0-9-]{1,40}){0,5}$/i
 
 /** Pieces that only some players have. */
-const SPECIAL = /^(?:cape|wings|hat|bandana|shield)-(og|dev)$/
+const SPECIAL = /^(?:cape|wings|hat|bandana|shield)-(og|dev|creator)$/
 /** Who has them stays so. Who hasn't may get them soon, and after a failure it is asked again soon. */
 const BADGES_KNOWN = 6 * 3600_000
 const BADGES_MISSING = 120_000
@@ -112,7 +115,7 @@ async function bodyOf(request: IncomingMessage, most = MAX_BODY): Promise<Record
  * It never sees a Minecraft token and is never told which server someone plays on. The players
  * someone asks about are answered and dropped, not stored and not logged.
  */
-export function createApp({ secret, hasJoined, badgesOf, look, verdict, now = Date.now }: AppOptions) {
+export function createApp({ secret, hasJoined, badgesOf, look, ticket, verdict, now = Date.now }: AppOptions) {
   const signer = new Signer(secret, now)
   const online = new Map<string, { until: number; wears?: string; cape?: string }>()
   /** The last emote of each player, or that it ended. Numbered, so a game can ask for what it has not seen. */
@@ -273,6 +276,27 @@ export function createApp({ secret, hasJoined, badgesOf, look, verdict, now = Da
         line--
       }
       return { cape: stateOf(id, name) }
+    },
+
+    // For the gallery. The other server sends what someone wants to show there, with a word that it was asked to.
+    'POST /v1/cape/look': async (request) => {
+      if (!viewers.allow(addressOf(request))) throw new Refused(429, 'Too many requests')
+      if (!look || !ticket) throw new Refused(404, 'Not found')
+      const body = await bodyOf(request, MAX_CAPE_BODY)
+      const [until, sum] = typeof body.ticket === 'string' ? body.ticket.split('.') : []
+      if (typeof body.picture !== 'string' || typeof body.name !== 'string' || !until || sum !== createHash('sha256').update(body.picture).digest('hex')) throw new Refused(403, 'Nobody asked for this')
+      if (!(await ticket(body.ticket as string).catch(() => false))) throw new Refused(403, 'Nobody asked for this')
+      if (line >= MAX_LINE) throw new Refused(503, 'Too many capes at once')
+      if (badName(body.name)) return { refused: 'name' }
+      line++
+      try {
+        const seen = await look(Buffer.from(body.picture, 'base64'))
+        return 'refused' in seen ? seen : { cape: seen.cape, picture: Buffer.from(seen.picture).toString('base64') }
+      } catch {
+        throw new Refused(503, 'The cape could not be checked')
+      } finally {
+        line--
+      }
     },
 
     // Whoever asks has to know who wears which cape, which only those hear who play with them.

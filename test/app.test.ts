@@ -40,6 +40,7 @@ beforeEach(async () => {
       if (text === 'broken') throw new Error('nobody looks')
       return text === 'bad' ? { refused: 'picture' } : { cape: fileOf(`seen ${text}`), picture: Buffer.from(`clean ${text}`) }
     },
+    ticket: async (value) => value.endsWith('.ok'),
     verdict: async (capes, players) => {
       if (!verdicts) throw new Error('down')
       return { hidden: verdicts.hidden.filter((c) => capes.includes(c)), barred: verdicts.barred.filter((p) => players.includes(p)) }
@@ -302,4 +303,14 @@ test('capes leave the memory when nobody wears them, and nobody can bring them w
   const answers = []
   for (let i = 0; i < 20; i++) answers.push((await send('POST', '/v1/cape', { picture: png(`good ${i}`) }, a)).status)
   assert.ok(answers.filter((s) => s === 429).length >= 8, answers.join())
+})
+
+test('capes for the gallery are only looked at when the other server asks for it', async () => {
+  const picture = png('good'), ticket = (sum = createHash('sha256').update(picture).digest('hex')) => `9999999999999.${sum}.ok`
+  const look = (body: object) => send('POST', '/v1/cape/look', { picture, name: 'Sky', ticket: ticket(), ...body })
+  assert.deepEqual((await look({})).body, { cape: fileOf('seen good'), picture: png('clean good') })
+  for (const bad of [{ ticket: undefined }, { ticket: 'x' }, { ticket: ticket('0'.repeat(64)) }, { ticket: ticket().replace('ok', 'no') }, { picture: png('other') }, { name: 5 }]) assert.equal((await look(bad)).status, 403)
+  const other = png('bad')
+  assert.deepEqual((await look({ picture: other, ticket: ticket(createHash('sha256').update(other).digest('hex')) })).body, { refused: 'picture' })
+  assert.deepEqual((await look({ name: 'h1tler' })).body, { refused: 'name' })
 })
